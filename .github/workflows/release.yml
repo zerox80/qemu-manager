@@ -1,0 +1,165 @@
+name: Release
+
+# Ein Tag wie v0.1.0 baut die Pakete, installiert sie zur Probe auf mehreren Distributionen
+# und veröffentlicht sie danach als GitHub-Release. Manuell gestartet entsteht nur das Artefakt.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # Ältere glibc als Basis, damit das Programm auch auf Debian 12 und ähnlich alten Systemen läuft
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Rust stable
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Paketwerkzeuge
+        run: cargo install --locked cargo-deb cargo-generate-rpm
+      - name: Version prüfen
+        run: |
+          v=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          echo "VERSION=$v" >> "$GITHUB_ENV"
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$v" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME passt nicht zur Version $v in Cargo.toml"
+            exit 1
+          fi
+      - run: cargo build --release --locked
+      - run: cargo test --release --locked
+      - name: Pakete bauen
+        run: |
+          cargo deb --no-build
+          cargo generate-rpm
+          name="qemu-manager-$VERSION-x86_64-linux"
+          mkdir -p "dist/$name"
+          cp target/release/qemu-manager README.md LICENSE packaging/qemu-manager.desktop packaging/qemu-manager.svg "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          rm -r "dist/$name"
+          cp target/debian/*.deb target/generate-rpm/*.rpm dist/
+      - name: Crate-Archiv für Gentoo
+        # Alle Abhängigkeiten (für alle Plattformen, wie Cargo.lock sie nennt) im Aufbau,
+        # den cargo.eclass unter ${WORKDIR}/cargo_home/gentoo erwartet
+        run: |
+          cargo vendor --locked --versioned-dirs crates/cargo_home/gentoo > /dev/null
+          tar -C crates --owner=0 --group=0 --numeric-owner --sort=name --mtime=@0 \
+            -cJf "dist/qemu-manager-$VERSION-crates.tar.xz" cargo_home
+      - name: Prüfsummen
+        run: |
+          cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pakete
+          path: dist/
+          if-no-files-found: error
+
+  test:
+    needs: build
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: debian:12
+            install: apt-get update && apt-get install -y ./dist/*.deb
+          - image: ubuntu:24.04
+            install: apt-get update && apt-get install -y ./dist/*.deb
+          - image: fedora:latest
+            install: dnf install -y ./dist/*.rpm
+          - image: opensuse/tumbleweed
+            install: zypper --non-interactive install --allow-unsigned-rpm ./dist/*.rpm
+    container: ${{ matrix.image }}
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: pakete
+          path: dist
+      - name: Paket installieren
+        run: ${{ matrix.install }}
+      - name: Programm aufrufen
+        run: |
+          qemu-manager --help
+          qemu-manager --list
+          test -x /usr/bin/qemu-manager
+          test -f /usr/share/applications/qemu-manager.desktop
+          test -f /usr/share/icons/hicolor/scalable/apps/qemu-manager.svg
+
+  release:
+    needs: test
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: pakete
+          path: dist
+      - name: Release anlegen
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          cat > notes.md <<NOTES
+          ## Installation
+
+          **Debian / Ubuntu**
+
+          \`\`\`bash
+          sudo apt install ./qemu-manager_${v}-1_amd64.deb
+          \`\`\`
+
+          **Fedora**
+
+          \`\`\`bash
+          sudo dnf install ./qemu-manager-${v}-1.x86_64.rpm
+          \`\`\`
+
+          **openSUSE**
+
+          \`\`\`bash
+          sudo zypper install --allow-unsigned-rpm ./qemu-manager-${v}-1.x86_64.rpm
+          \`\`\`
+
+          **Gentoo:** Das Repository ist zugleich ein Overlay, siehe [README](https://github.com/${GITHUB_REPOSITORY}#gentoo).
+          \`qemu-manager-${v}-crates.tar.xz\` enthält die Rust-Abhängigkeiten für das ebuild.
+
+          **Andere Distributionen:** \`qemu-manager-${v}-x86_64-linux.tar.gz\` enthält das Programm,
+          Desktop-Eintrag und Symbol. Prüfsummen stehen in \`SHA256SUMS\`.
+          NOTES
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" --title "QEMU-Manager $v" --notes-file notes.md --verify-tag
+
+  gentoo:
+    # Trägt die Prüfsummen der neuen Version ins Manifest des Overlays ein (Branch main)
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+      - uses: actions/download-artifact@v8
+        with:
+          name: pakete
+          path: dist
+      - name: ebuild und Manifest
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          CRATES_TARBALL="dist/qemu-manager-$v-crates.tar.xz" packaging/gentoo-bump.sh "$v"
+          git add app-emulation/qemu-manager
+          if git diff --cached --quiet; then
+            echo "Overlay ist schon aktuell."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Gentoo: Manifest für qemu-manager-$v"
+          git push origin HEAD:main

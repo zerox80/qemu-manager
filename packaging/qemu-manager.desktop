@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=QEMU-Manager
+GenericName=Virtuelle Maschinen
+Comment=QEMU-VMs auf diesem Rechner finden, starten und bedienen
+Exec=qemu-manager
+Icon=qemu-manager
+Terminal=false
+Categories=System;Emulator;
+Keywords=QEMU;KVM;VM;Virtualisierung;virtual machine;
+StartupWMClass=qemu-manager
