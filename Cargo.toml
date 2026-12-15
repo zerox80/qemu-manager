@@ -1,0 +1,78 @@
+[package]
+name = "qemu-manager"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "QEMU-VMs verwalten – Oberfläche im Stil des VirtualBox-Managers"
+authors = ["zerox80"]
+license = "MIT"
+repository = "https://github.com/zerox80/qemu-manager"
+readme = "README.md"
+keywords = ["qemu", "kvm", "virtualization", "vm", "egui"]
+categories = ["virtualization", "gui"]
+
+[dependencies]
+chrono = { version = "0.4.46", default-features = false, features = ["clock", "std"] }
+dirs = "7.0.0"
+eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "glow", "wayland", "x11", "clipboard"] }
+egui = { version = "0.38.1", default-features = false, features = ["default_fonts", "monochrome_emoji_fonts"] }
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true
+
+# Pakete: `cargo deb` (cargo-deb) und `cargo generate-rpm` (cargo-generate-rpm), nach `cargo build --release`.
+[package.metadata.deb]
+maintainer = "zerox80 <115537871+zerox80@users.noreply.github.com>"
+copyright = "2026 zerox80"
+license-file = ["LICENSE", "0"]
+section = "admin"
+priority = "optional"
+extended-description = """\
+Findet alle QEMU-VMs auf dem Rechner (laufende Prozesse, VM-Ordner, lose Plattenabbilder, \
+quickemu, libvirt) und zeigt sie in einer ruhigen Oberfläche im Stil des VirtualBox-Managers: \
+Liste mit Live-Vorschau, Details, Snapshots, Start/Stopp sowie RDP und SSH per Klick."""
+# Grafik, Wayland und X11 lädt winit/glutin zur Laufzeit per dlopen, daher stehen sie hier ausdrücklich.
+depends = "$auto, libegl1, libgl1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libwayland-cursor0, libwayland-egl1, libx11-6, libx11-xcb1, libxcursor1, libxrandr2, libxi6"
+recommends = "qemu-utils, fontconfig"
+suggests = "freerdp3-x11 | freerdp2-x11, qemu-system-x86"
+assets = [
+    ["target/release/qemu-manager", "usr/bin/", "755"],
+    ["packaging/qemu-manager.desktop", "usr/share/applications/", "644"],
+    ["packaging/qemu-manager.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
+    ["README.md", "usr/share/doc/qemu-manager/", "644"],
+]
+
+[package.metadata.generate-rpm]
+summary = "Oberfläche im Stil des VirtualBox-Managers für QEMU-VMs"
+assets = [
+    { source = "target/release/qemu-manager", dest = "/usr/bin/qemu-manager", mode = "755" },
+    { source = "packaging/qemu-manager.desktop", dest = "/usr/share/applications/qemu-manager.desktop", mode = "644" },
+    { source = "packaging/qemu-manager.svg", dest = "/usr/share/icons/hicolor/scalable/apps/qemu-manager.svg", mode = "644" },
+    { source = "README.md", dest = "/usr/share/doc/qemu-manager/README.md", mode = "644", doc = true },
+    { source = "LICENSE", dest = "/usr/share/licenses/qemu-manager/LICENSE", mode = "644", doc = true },
+]
+
+# Bibliotheks-Fähigkeiten statt Paketnamen: gilt für Fedora, RHEL-Klone und openSUSE gleichermaßen.
+[package.metadata.generate-rpm.requires]
+"libEGL.so.1()(64bit)" = "*"
+"libGL.so.1()(64bit)" = "*"
+"libxkbcommon.so.0()(64bit)" = "*"
+"libxkbcommon-x11.so.0()(64bit)" = "*"
+"libwayland-client.so.0()(64bit)" = "*"
+"libwayland-cursor.so.0()(64bit)" = "*"
+"libwayland-egl.so.1()(64bit)" = "*"
+"libX11.so.6()(64bit)" = "*"
+"libX11-xcb.so.1()(64bit)" = "*"
+"libXcursor.so.1()(64bit)" = "*"
+"libXrandr.so.2()(64bit)" = "*"
+"libXi.so.6()(64bit)" = "*"
+
+[package.metadata.generate-rpm.recommends]
+"/usr/bin/qemu-img" = "*"
+"/usr/bin/fc-match" = "*"
