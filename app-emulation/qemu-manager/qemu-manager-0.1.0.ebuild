@@ -19,6 +19,8 @@ LICENSE="MIT"
 LICENSE+=" Apache-2.0 Boost-1.0 ISC MIT MPL-2.0 OFL-1.1 UbuntuFontLicense-1.0 Unicode-3.0 ZLIB"
 SLOT="0"
 KEYWORDS="~amd64"
+# Nicht auf den Gentoo-Mirrors: direkt von GitHub laden
+RESTRICT="mirror"
 
 # winit/glutin laden OpenGL/EGL, Wayland und X11 erst zur Laufzeit (dlopen).
 RDEPEND="
