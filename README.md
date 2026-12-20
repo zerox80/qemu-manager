@@ -135,6 +135,16 @@ VirtualBox-VMs (Ordner mit `*.vbox` oder einem `vmctl`, das `VBoxManage` aufruft
 
 Plattengrößen und Snapshots kommen aus `qemu-img info -U` (liest auch bei laufender VM, ohne Sperre).
 
+## vmctl: QEMU/KVM-VMs von der Kommandozeile steuern
+
+Unter [`vmctl/`](vmctl/) liegen zwei Skripte für dieselbe Aufgabe ohne Oberfläche:
+`vmctl` steuert eine VM in ihrem eigenen Ordner von der Kommandozeile (Start/Stopp,
+Snapshots, PowerShell per SSH, Screenshot, Tastatur, QEMU-Monitor; Python 3 ohne
+Zusatzpakete), `start.sh` ist ein Beispiel zum Starten einer Windows-VM unter QEMU/KVM.
+Legt man beide Skripte in einen VM-Ordner, erkennt die Oberfläche ihn und nutzt `vmctl`
+für Start/Stopp, Snapshots und SSH. Einrichtung, `vmctl.conf` und alle Befehle:
+[vmctl/README.md](vmctl/README.md).
+
 ## Bedienung
 
 - **Aufbau wie im VirtualBox-Manager:** oben die Werkzeugleiste für die gewählte Maschine, links die Liste

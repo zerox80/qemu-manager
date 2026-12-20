@@ -1,0 +1,9 @@
+# Werte für diese VM. Eine Zeile pro Wert, # leitet Kommentare ein.
+# Umgebungsvariablen überschreiben die Datei. Vorlage: aushängen und anpassen.
+
+# NAME=my-vm            QEMU-Prozessname (-name …,process=…); Standard: Ordnername.
+#                       Einfacher Name ohne Leerzeichen (Buchstaben, Ziffern, - _).
+# SSH_PORT=2222         Port auf 127.0.0.1, der in der VM auf Port 22 (SSH) zeigt.
+# SSH_USER=admin        Benutzer in der VM, mit Administrationsrechten.
+# DISK=disk.qcow2       Platte, relativ zum Ordner oder absoluter Pfad.
+# VARS=OVMF_VARS.fd     UEFI-Variablen; Snapshots sichern sie mit.

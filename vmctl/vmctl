@@ -1,0 +1,329 @@
+#!/usr/bin/env -S python3 -I
+"""vmctl - Steuerung einer QEMU/KVM-VM von der Kommandozeile.
+
+Jeder Ordner mit diesem Skript ist eine eigene VM: start.sh, disk.qcow2,
+vmctl.conf und ssh/id_ed25519 (Aufbau und Einrichtung steht in der README
+neben diesem Skript).
+
+  vmctl start [install]     VM starten (im Hintergrund, mit QEMU-Fenster)
+  vmctl stop                sauber herunterfahren (per SSH, sonst ACPI) und warten, bis die VM aus ist
+  vmctl kill                hart ausschalten
+  vmctl status              läuft die VM? SSH erreichbar?
+  vmctl ps '<PowerShell>'   PowerShell in der VM ausführen (per SSH, Benutzer mit Adminrechten)
+  vmctl ps - < skript.ps1   PowerShell-Skript von stdin ausführen (beliebig lang, mehrzeilig)
+  vmctl ps-file SKRIPT.ps1  lokales PowerShell-Skript in der VM ausführen
+  vmctl ssh [args]          interaktive SSH-Sitzung (PowerShell) bzw. beliebige ssh-Argumente
+  vmctl copy-to LOCAL REMOTE      Datei/Ordner in die VM kopieren (scp)
+  vmctl copy-from REMOTE LOCAL    Datei/Ordner aus der VM holen (scp)
+  vmctl screenshot [DATEI]  Bildschirm der VM als PNG speichern (Standard: screenshot.png)
+  vmctl key COMBO...        Tasten senden, z. B.  vmctl key ctrl-alt-delete  /  meta_l-r  /  ret
+  vmctl type 'TEXT'         Text tippen (für ein deutsches Tastaturlayout in der VM)
+  vmctl update [status|start]     Windows Update: Stand anzeigen bzw. neuen Durchlauf starten
+                            (setzt die geplante Aufgabe Windows-Update-Setup und C:\\Setup\\wu.log voraus)
+  vmctl monitor 'CMD'       roher QEMU-Monitor-Befehl (HMP), z. B. 'info status'
+  vmctl snapshot list|create NAME|restore NAME|delete NAME
+                            Snapshots der ganzen VM (Platte + UEFI-Variablen); nur bei ausgeschalteter VM
+
+Konfiguration über vmctl.conf im selben Ordner (KEY=VALUE, eine Zeile pro Wert);
+Umgebungsvariablen überschreiben die Datei. Schlüssel: NAME (QEMU-Prozessname,
+Standard: Ordnername), SSH_PORT (Standard 2222), SSH_USER (Standard admin),
+DISK (Standard disk.qcow2), VARS (Standard OVMF_VARS.fd).
+
+Ausgabe von "ps": alles als Text auf stdout; Warnungen mit "WARNUNG:", Fehler mit "FEHLER:".
+Exit-Code 1, wenn ein Fehler auftrat, sonst 0 (bzw. der Wert von "exit N").
+"""
+import base64
+import os
+import re
+import socket
+import subprocess
+import sys
+import time
+
+DIR = os.path.dirname(os.path.realpath(__file__))
+
+
+def load_conf() -> dict:
+    """vmctl.conf lesen (KEY=VALUE, Zeilen mit # sind Kommentare)."""
+    conf = {}
+    path = os.path.join(DIR, "vmctl.conf")
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, _, val = line.partition("=")
+                conf[key.strip()] = val.strip().strip("'\"")
+    return conf
+
+
+CONF = load_conf()
+
+
+def setting(name: str, default: str) -> str:
+    """Umgebungsvariable schlägt vmctl.conf schlägt Standardwert."""
+    return os.environ.get(name) or CONF.get(name) or default
+
+
+def path_of(value: str) -> str:
+    return value if os.path.isabs(value) else os.path.join(DIR, value)
+
+
+NAME = setting("NAME", os.path.basename(DIR))
+SSH_PORT = setting("SSH_PORT", "2222")
+SSH_USER = setting("SSH_USER", "admin")
+DISK = path_of(setting("DISK", "disk.qcow2"))
+VARS = path_of(setting("VARS", "OVMF_VARS.fd"))
+SOCK = os.path.join(DIR, "monitor.sock")
+KEY = os.path.join(DIR, "ssh", "id_ed25519")
+KNOWN = os.path.join(DIR, "ssh", "known_hosts")
+SSH_BASE = [
+    "-F", "/dev/null", "-i", KEY, "-o", "IdentitiesOnly=yes",
+    "-o", "StrictHostKeyChecking=accept-new", "-o", f"UserKnownHostsFile={KNOWN}",
+    "-o", "ConnectTimeout=10", "-o", "LogLevel=ERROR",
+]
+SSH_OPTS = SSH_BASE + ["-o", "BatchMode=yes"]
+TARGET = f"{SSH_USER}@127.0.0.1"
+
+
+PS_RUNNER = r"""
+try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {}
+$ProgressPreference = 'SilentlyContinue'
+$global:__vmctl_err = $false
+try {
+    $__src = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::In.ReadToEnd().Trim()))
+    $__sb = [ScriptBlock]::Create($__src)
+    & $__sb *>&1 | ForEach-Object {
+        if ($_ -is [Management.Automation.ErrorRecord]) { $global:__vmctl_err = $true; 'FEHLER: ' + ($_ | Out-String).Trim() }
+        elseif ($_ -is [Management.Automation.WarningRecord]) { 'WARNUNG: ' + $_.Message }
+        elseif ($_ -is [Management.Automation.VerboseRecord]) { 'VERBOSE: ' + $_.Message }
+        elseif ($_ -is [Management.Automation.DebugRecord]) { 'DEBUG: ' + $_.Message }
+        elseif ($_ -is [Management.Automation.InformationRecord]) { [string]$_.MessageData }
+        else { $_ }
+    } | Out-String -Stream -Width 250
+} catch {
+    'FEHLER: ' + ($_ | Out-String).Trim()
+    exit 1
+}
+if ($global:__vmctl_err) { exit 1 }
+"""
+PS_RUNNER_ENC = base64.b64encode(PS_RUNNER.encode("utf-16-le")).decode()
+
+UPDATE_STATUS = r"""
+$cv = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+'Windows-Build: {0}.{1} ({2})' -f $cv.CurrentBuild, $cv.UBR, $cv.DisplayVersion
+$t = Get-ScheduledTask -TaskName 'Windows-Update-Setup' -ErrorAction SilentlyContinue
+if ($t) { 'Update-Aufgabe: ' + $t.State } else { 'Update-Aufgabe: nicht vorhanden' }
+if (Test-Path C:\Setup\wu-fertig.txt) { 'FERTIG, alle Updates installiert (Build ' + (Get-Content C:\Setup\wu-fertig.txt) + ')' }
+else { 'Noch nicht fertig (oder mit Fehler beendet, siehe Protokoll).' }
+'--- C:\Setup\wu.log (letzte 15 Zeilen)'
+if (Test-Path C:\Setup\wu.log) { Get-Content C:\Setup\wu.log -Tail 15 } else { '(noch kein Protokoll)' }
+"""
+UPDATE_START = r"""
+Remove-Item C:\Setup\wu-runde.txt -ErrorAction SilentlyContinue
+Enable-ScheduledTask -TaskName 'Windows-Update-Setup' | Out-Null
+Start-ScheduledTask -TaskName 'Windows-Update-Setup'
+'Windows Update gestartet. Stand: vmctl update status (die VM startet dabei ggf. neu).'
+"""
+
+
+def run_ps(script: str) -> int:
+    payload = base64.b64encode(script.encode("utf-8"))
+    return subprocess.run(
+        ["ssh", *SSH_OPTS, "-p", SSH_PORT, TARGET,
+         f"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {PS_RUNNER_ENC}"],
+        input=payload).returncode
+
+
+def vm_running() -> bool:
+    # exakter Prozessname (QEMU -name ...,process=...), trifft keine Shells mit dem Namen in der Kommandozeile
+    return subprocess.run(["pgrep", "-x", NAME], capture_output=True).returncode == 0
+
+
+def snapshot(args) -> int:
+    vars_dir = os.path.join(DIR, "snapshots")
+    if not args or args[0] == "list":
+        return subprocess.run(["qemu-img", "snapshot", "-U", "-l", DISK]).returncode
+    if len(args) != 2 or args[0] not in ("create", "restore", "delete"):
+        sys.exit("Nutzung: vmctl snapshot list | create NAME | restore NAME | delete NAME")
+    action, name = args
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", name):
+        sys.exit("Snapshot-Name: nur Buchstaben, Ziffern, . _ -")
+    if vm_running():
+        sys.exit("Die VM läuft. Erst herunterfahren (vmctl stop), dann Snapshot.")
+    vars_snap = os.path.join(vars_dir, f"{name}.OVMF_VARS.fd")
+    flag = {"create": "-c", "restore": "-a", "delete": "-d"}[action]
+    rc = subprocess.run(["qemu-img", "snapshot", flag, name, DISK]).returncode
+    if rc != 0:
+        return rc
+    import shutil
+    if action == "create":
+        os.makedirs(vars_dir, exist_ok=True)
+        shutil.copy2(VARS, vars_snap)
+    elif action == "restore" and os.path.exists(vars_snap):
+        shutil.copy2(vars_snap, VARS)
+    elif action == "delete" and os.path.exists(vars_snap):
+        os.remove(vars_snap)
+    print(f"Snapshot {action}: {name}")
+    return 0
+
+
+def monitor(cmd: str) -> str:
+    """Einen HMP-Befehl über den Monitor-Socket schicken und die Antwort liefern."""
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        s.connect(SOCK)
+    except OSError:
+        sys.exit("VM läuft nicht (kein Monitor-Socket). Starten mit: vmctl start")
+    s.settimeout(30)
+
+    def read_prompt() -> str:
+        buf = b""
+        while not buf.endswith(b"(qemu) "):
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+        return buf.decode(errors="replace")
+
+    read_prompt()
+    s.sendall(cmd.encode() + b"\n")
+    out = read_prompt()
+    s.close()
+    out = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", out)
+    out = out.split("\n", 1)[1] if "\n" in out else ""
+    return out.removesuffix("(qemu) ").strip()
+
+
+# Zeichen -> QEMU-Tastenname, für ein deutsches Tastaturlayout im Gast
+DE = {" ": "spc", "\n": "ret", "\t": "tab",
+      "-": "slash", "_": "shift-slash", ".": "dot", ":": "shift-dot", ",": "comma",
+      ";": "shift-comma", "/": "shift-7", "(": "shift-8", ")": "shift-9", "=": "shift-0",
+      "!": "shift-1", '"': "shift-2", "§": "shift-3", "$": "shift-4", "%": "shift-5",
+      "&": "shift-6", "?": "shift-minus", "ß": "minus", "\\": "alt_r-minus",
+      "+": "bracket_right", "*": "shift-bracket_right", "~": "alt_r-bracket_right",
+      "#": "backslash", "'": "shift-backslash", "<": "less", ">": "shift-less",
+      "|": "alt_r-less", "{": "alt_r-7", "[": "alt_r-8", "]": "alt_r-9", "}": "alt_r-0",
+      "@": "alt_r-q", "€": "alt_r-e", "^": "grave_accent", "°": "shift-grave_accent",
+      "ä": "apostrophe", "ö": "semicolon", "ü": "bracket_left",
+      "Ä": "shift-apostrophe", "Ö": "shift-semicolon", "Ü": "shift-bracket_left"}
+
+
+def key_for(ch: str) -> str:
+    if ch in DE:
+        return DE[ch]
+    if ch.isdigit():
+        return ch
+    if ch.isascii() and ch.isalpha():
+        k = {"y": "z", "z": "y"}.get(ch.lower(), ch.lower())
+        return f"shift-{k}" if ch.isupper() else k
+    sys.exit(f"Zeichen nicht tippbar: {ch!r}")
+
+
+def ssh_ok() -> bool:
+    r = subprocess.run(["ssh", *SSH_OPTS, "-p", SSH_PORT, TARGET, "exit 0"],
+                       capture_output=True)
+    return r.returncode == 0
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__)
+        return 0
+    cmd, args = argv[0], argv[1:]
+
+    if cmd == "start":
+        if vm_running():
+            print("VM läuft bereits.")
+            return 0
+        # NAME und SSH_PORT an start.sh durchreichen, damit beide denselben Wert nutzen
+        env = os.environ.copy()
+        env["VM_NAME"] = NAME
+        env["SSH_PORT"] = SSH_PORT
+        log = open(os.path.join(DIR, "qemu.log"), "w")
+        subprocess.Popen([os.path.join(DIR, "start.sh"), *args], cwd=DIR, stdout=log,
+                         stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                         start_new_session=True, env=env)
+        time.sleep(2)
+        print("VM gestartet. Windows braucht ca. 30-60 s bis SSH antwortet (vmctl status).")
+    elif cmd == "stop":
+        if not vm_running():
+            print("VM ist bereits aus.")
+            return 0
+        # Windows ignoriert das ACPI-Signal manchmal (z. B. bei angemeldeter Konsole),
+        # daher zuerst per SSH herunterfahren und ACPI nur als Rückfall.
+        if ssh_ok():
+            run_ps("Stop-Computer -Force")
+            print("Herunterfahren per SSH angestoßen (Stop-Computer -Force).")
+        else:
+            monitor("system_powerdown")
+            print("SSH nicht erreichbar, Herunterfahren per ACPI angestoßen.")
+        for _ in range(60):
+            if not vm_running():
+                print("VM ist aus.")
+                return 0
+            time.sleep(3)
+        print("VM läuft nach 3 min noch. Bildschirm prüfen (vmctl screenshot), notfalls vmctl kill.")
+        return 1
+    elif cmd == "kill":
+        monitor("quit")
+        print("VM hart beendet.")
+    elif cmd == "status":
+        print("QEMU:", monitor("info status"))
+        print("SSH :", "erreichbar" if ssh_ok() else "nicht erreichbar")
+    elif cmd == "ps":
+        if not args:
+            sys.exit("Nutzung: vmctl ps '<PowerShell>'  oder  vmctl ps - < skript.ps1")
+        script = sys.stdin.read() if args == ["-"] else " ".join(args)
+        return run_ps(script)
+    elif cmd == "ps-file":
+        if len(args) != 1:
+            sys.exit("Nutzung: vmctl ps-file SKRIPT.ps1")
+        with open(args[0], encoding="utf-8-sig") as fh:
+            return run_ps(fh.read())
+    elif cmd == "update":
+        if args in ([], ["status"]):
+            return run_ps(UPDATE_STATUS)
+        if args == ["start"]:
+            return run_ps(UPDATE_START)
+        sys.exit("Nutzung: vmctl update [status|start]")
+    elif cmd == "snapshot":
+        return snapshot(args)
+    elif cmd == "ssh":
+        return subprocess.run(["ssh", *SSH_BASE, "-t", "-p", SSH_PORT, TARGET,
+                               *(args or ["powershell.exe", "-NoLogo"])]).returncode
+    elif cmd in ("copy-to", "copy-from"):
+        if len(args) != 2:
+            sys.exit(f"Nutzung: vmctl {cmd} QUELLE ZIEL")
+        src, dst = args
+        if cmd == "copy-to":
+            dst = f"{TARGET}:{dst}"
+        else:
+            src = f"{TARGET}:{src}"
+        return subprocess.run(["scp", *SSH_OPTS, "-r", "-P", SSH_PORT, src, dst]).returncode
+    elif cmd == "screenshot":
+        path = os.path.abspath(args[0] if args else "screenshot.png")
+        out = monitor(f"screendump {path} -f png")
+        if out:
+            sys.exit(out)
+        print(path)
+    elif cmd == "key":
+        for combo in args:
+            out = monitor(f"sendkey {combo}")
+            if out:
+                sys.exit(out)
+            time.sleep(0.15)
+    elif cmd == "type":
+        for ch in " ".join(args):
+            monitor(f"sendkey {key_for(ch)}")
+            time.sleep(0.06)
+    elif cmd == "monitor":
+        print(monitor(" ".join(args)))
+    else:
+        sys.exit(f"Unbekannter Befehl: {cmd}\n{__doc__}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
